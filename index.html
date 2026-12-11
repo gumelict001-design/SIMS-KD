@@ -147,6 +147,10 @@ hr.sep { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
 .tierswitch { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 20px; overflow: hidden; }
 .tierswitch button { border: 0; background: #fff; padding: 6px 14px; font-size: 12px; font-weight: 700; color: var(--ink-soft); }
 .tierswitch button.on { background: var(--brand); color: #fff; }
+.logo.hasimg { background: transparent !important; padding: 0; overflow: hidden; }
+.logo.hasimg img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.logobox { display:flex; align-items:center; justify-content:center; min-height:70px; padding:10px; border:1px dashed #bbb; border-radius:10px; margin-bottom:8px; background:#fafafa; }
+.logobox img { max-height:60px; max-width:180px; }
 </style>
 </head>
 <body>
@@ -162,6 +166,7 @@ hr.sep { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
 const DB_NAME = 'shopPosDB';
 const DB_VERSION = 2;
 let db;
+var LOGO_CACHE = '';
 let state = {
 currentUser: null,
 cart: [],
@@ -187,8 +192,7 @@ _processingDebtSale: false,
 priceTier: 'retail',
 editOrig: null,
 };
-// For Firebase JS SDK v7.20.0 and later, measurementId is optional
-const firebaseConfig = {
+  const firebaseConfig = {
   apiKey: "AIzaSyBkovjW1GeBHmh1W5Kf8qJcyM54SPYwhJc",
   authDomain: "sims-kd.firebaseapp.com",
   projectId: "sims-kd",
@@ -225,7 +229,7 @@ function stopListeners() {
   unsubs.forEach(function (u) { try { u(); } catch (e) {} });
   unsubs = [];
   STORES.forEach(function (s) { cache[s].clear(); });
-}
+}  
 function startListeners(role) {
   stopListeners();
   const waits = storesForRole(role).map(function (store) {
@@ -345,11 +349,15 @@ return row ? row.value : fallback;
 }
 async function setSetting(key, value) {
   await put('settings', { key, value });
-  if (key === 'shopName') { publishShopName(value); }
+  if (key === 'shopName') { publishPublic({ shopName: String(value || '').slice(0, 80) }); }
+  if (key === 'logo') { publishPublic({ logo: String(value || '') }); }
 }
-function publishShopName(name) {
-  try { localStorage.setItem('shopName', name); } catch (e) {}
-  fdb.doc('meta/public').set({ shopName: String(name || '').slice(0, 80), updatedAt: Date.now() }).catch(function () {});
+function publishPublic(obj) {
+  try {
+    if (obj.shopName !== undefined) localStorage.setItem('shopName', obj.shopName);
+    if (obj.logo !== undefined) localStorage.setItem('shopLogo', obj.logo);
+  } catch (e) {}
+  fdb.doc('meta/public').set(Object.assign({}, obj, { updatedAt: Date.now() }), { merge: true }).catch(function () {});
 }
 async function hashPin(pin) {
 const enc = new TextEncoder().encode(pin);
@@ -639,10 +647,14 @@ document.getElementById('loginUsername').focus();
 }
 async function loadLoginMeta() {
 const shopName = await getSetting('shopName', 'Shop POS');
+LOGO_CACHE = await getSetting('logo', '');
 const el1 = document.getElementById('loginShopName');
 const el2 = document.getElementById('loginLogo');
 if (el1) el1.textContent = shopName;
-if (el2) el2.textContent = shopName.charAt(0).toUpperCase();
+if (el2) {
+if (LOGO_CACHE) { el2.classList.add('hasimg'); el2.innerHTML = '<img src="' + LOGO_CACHE + '" alt="">'; }
+else { el2.textContent = shopName.charAt(0).toUpperCase(); }
+}
 }
 async function attemptLogin() {
 const errEl = document.getElementById('loginErr');
@@ -812,13 +824,14 @@ return t;
 }
 async function renderApp() {
 const shopName = await getSetting('shopName', 'Shop POS');
+LOGO_CACHE = await getSetting('logo', '');
 try { localStorage.setItem('shopName', shopName); } catch (e) {}
 const tabs = tabsForRole(state.currentUser.role);
 const app = document.getElementById('app');
 app.innerHTML =
 '<div class="topbar">' +
 '<div class="brandmark">' +
-'<div class="logo">' + shopName.charAt(0).toUpperCase() + '</div>' +
+'<div class="logo' + (LOGO_CACHE ? ' hasimg' : '') + '">' + (LOGO_CACHE ? '<img src="' + LOGO_CACHE + '" alt="">' : shopName.charAt(0).toUpperCase()) + '</div>' +
 '<div class="shopname">' + esc(shopName) + '</div>' +
 '</div>' +
 '<div class="userchip">' +
@@ -1091,6 +1104,7 @@ const el = document.getElementById('receiptPrint');
 el.innerHTML =
 '<div style="width:280px; font-family:var(--mono); padding:16px; margin:0 auto;">' +
 '<div style="text-align:center; margin-bottom:10px;">' +
+logoImgHtml() +
 '<div style="font-weight:700;">' + esc(shopName) + '</div>' +
 (addr ? '<div style="font-size:11px;">' + esc(addr) + '</div>' : '') +
 (phone ? '<div style="font-size:11px;">' + esc(phone) + '</div>' : '') +
@@ -1471,16 +1485,15 @@ modal(
 async function confirmApplyMarkups(fillEmpty) {
 if (state.currentUser.role !== 'admin') return;
 closeModal();
-const { changes } = await planPriceUpdate(fillEmpty);
+const { markups, changes } = await planPriceUpdate(fillEmpty);
 for (const c of changes) {
 const p = c.product;
 c.before = { ...p, installerPrice: p.installerPrice !== undefined ? p.installerPrice : p.retailPrice };
 if (p.installerPrice === undefined) p.installerPrice = c.current.installerPrice;
 Object.assign(p, c.calc);
 await put('products', p);
-const diffs = PRICE_FIELDS.filter(f => c.calc[f.key] !== undefined && (isBlank(c.before[f.key]) || c.calc[f.key] !== c.current[f.key])).map(f => f.key + ': ' + (isBlank(c.before[f.key]) ? '(empty)' : fmt(c.current[f.key])) + ' → ' + fmt(c.calc[f.key]));
-await logActivity('product-edit', state.currentUser.name + ' applied price percentages to ' + p.name + ' [' + diffs.join('; ') + ']');
 }
+if (changes.length) { await logActivity('product-edit', state.currentUser.name + ' applied price percentages (' + PRICE_FIELDS.filter(f => markups[f.key] !== '').map(f => f.label + ' ' + markups[f.key] + '%').join(', ') + ') to ' + changes.length + (changes.length === 1 ? ' product' : ' products')); }
 toast('Prices updated on ' + changes.length + ' product(s).');
 }
 function openProductForm(productId, prefillBarcode) {
@@ -2011,6 +2024,7 @@ const shopName = await getSetting('shopName', '');
 const shopAddress = await getSetting('shopAddress', '');
 const shopPhone = await getSetting('shopPhone', '');
 const footer = await getSetting('receiptFooter', '');
+const logoNow = await getSetting('logo', '');
 const currency = await getSetting('currency', 'NGN');
 const threshold = await getSetting('lowStockThreshold', 5);
 const discount = await getSetting('discountPercent', 0);
@@ -2028,6 +2042,13 @@ main.innerHTML =
 '<div class="field"><label>Address</label><input type="text" id="stAddress" value="' + shopAddress + '"></div>' +
 '<div class="field"><label>Phone</label><input type="text" id="stPhone" value="' + shopPhone + '"></div>' +
 '<div class="field"><label>Receipt footer message</label><input type="text" id="stFooter" value="' + esc(footer) + '"></div>' +
+'<div class="field"><label>Shop logo</label>' +
+'<div class="logobox">' + (logoNow ? '<img src="' + logoNow + '" alt="logo">' : '<span style="color:#888; font-size:13px;">No logo yet</span>') + '</div>' +
+'<input type="file" id="logoFile" accept="image/*" class="hidden" onchange="handleLogoFile(this)">' +
+'<button class="btn btn-sm" onclick="document.getElementById(\'logoFile\').click()">Upload logo</button> ' +
+(logoNow ? '<button class="btn btn-sm" onclick="removeLogo()">Remove logo</button>' : '') +
+'<p style="font-size:12px; color:#888; margin-top:6px;">Use a simple PNG with a transparent background. It is shrunk automatically. On thermal receipt printers the logo prints in black and white.</p>' +
+'</div>' +
 '<button class="btn btn-primary" onclick="saveShopDetails()">Save</button>' +
 '</div>' +
 '<div class="card" style="margin-bottom:16px;">' +
@@ -2068,6 +2089,52 @@ PRICE_FIELDS.map(f => '<div class="field"><label>' + f.label + ' (% above cost)<
 '</div>' +
 '</div>';
 };
+function logoImgHtml() {
+return LOGO_CACHE ? '<img src="' + LOGO_CACHE + '" alt="" style="display:block; margin:0 auto 6px; max-width:140px; max-height:80px; filter:grayscale(1) contrast(1.15);">' : '';
+}
+async function handleLogoFile(input) {
+const file = input.files && input.files[0];
+if (!file) return;
+if (!/^image\//.test(file.type)) { toast('Please choose an image file.'); input.value = ''; return; }
+if (file.size > 5 * 1024 * 1024) { toast('That image is too large (max 5 MB).'); input.value = ''; return; }
+const reader = new FileReader();
+reader.onerror = () => toast('Could not read that file.');
+reader.onload = () => {
+const img = new Image();
+img.onerror = () => toast('That image could not be opened.');
+img.onload = async () => {
+const MAX = 300;
+const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+const w = Math.max(1, Math.round(img.width * scale));
+const h = Math.max(1, Math.round(img.height * scale));
+const canvas = document.createElement('canvas');
+canvas.width = w; canvas.height = h;
+const ctx = canvas.getContext('2d');
+ctx.drawImage(img, 0, 0, w, h);
+let data = canvas.toDataURL('image/png');
+if (data.length > 250000) {
+ctx.globalCompositeOperation = 'destination-over';
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(0, 0, w, h);
+data = canvas.toDataURL('image/jpeg', 0.85);
+}
+await setSetting('logo', data);
+LOGO_CACHE = data;
+await logActivity('settings', state.currentUser.name + ' changed the shop logo');
+toast('Logo saved.');
+renderApp();
+};
+img.src = reader.result;
+};
+reader.readAsDataURL(file);
+}
+async function removeLogo() {
+await setSetting('logo', '');
+LOGO_CACHE = '';
+await logActivity('settings', state.currentUser.name + ' removed the shop logo');
+toast('Logo removed.');
+renderApp();
+}
 async function saveShopDetails() {
 await setSetting('shopName', document.getElementById('stShopName').value.trim() || 'Shop POS');
 await setSetting('shopAddress', document.getElementById('stAddress').value.trim());
@@ -3041,6 +3108,7 @@ const el = document.getElementById('receiptPrint');
 el.innerHTML =
 '<div style="width:280px; font-family:var(--mono); padding:16px; margin:0 auto;">' +
 '<div style="text-align:center; margin-bottom:10px;">' +
+logoImgHtml() +
 '<div style="font-weight:700; font-size:16px;">' + esc(shopName) + '</div>' +
 (addr ? '<div style="font-size:11px;">' + esc(addr) + '</div>' : '') +
 (phone ? '<div style="font-size:11px;">' + esc(phone) + '</div>' : '') +
@@ -3234,7 +3302,7 @@ async function enterApp(silent) {
   }, function () {}));
   state.currentUser = { id: r.userId, name: r.name, role: r.role };
   CUR = await currencySymbol();
-  if (r.role === 'admin') { const sn = await getSetting('shopName', ''); if (sn) publishShopName(sn); }
+  if (r.role === 'admin') { const sn = await getSetting('shopName', ''); const lg = await getSetting('logo', ''); if (sn) publishPublic({ shopName: sn, logo: lg || '' }); }
   logActivity('login', r.name + ' logged in');
   renderApp();
   return true;
@@ -3277,22 +3345,27 @@ function renderLogin(stage) {
   document.getElementById('loginUsername').focus();
 }
 async function loadLoginMeta() {
-  function show(name) {
+  function show(name, logo) {
     const el1 = document.getElementById('loginShopName');
     const el2 = document.getElementById('loginLogo');
     if (el1) el1.textContent = name;
-    if (el2) el2.textContent = name.charAt(0).toUpperCase();
+    if (el2) {
+      if (logo && String(logo).indexOf('data:image/') === 0) { el2.classList.add('hasimg'); el2.innerHTML = '<img src="' + logo + '" alt="">'; }
+      else { el2.classList.remove('hasimg'); el2.textContent = name.charAt(0).toUpperCase(); }
+    }
     document.title = name;
   }
-  let cached = '';
-  try { cached = localStorage.getItem('shopName') || ''; } catch (e) {}
-  show(cached || 'Shop POS');
+  let cName = '', cLogo = '';
+  try { cName = localStorage.getItem('shopName') || ''; cLogo = localStorage.getItem('shopLogo') || ''; } catch (e) {}
+  show(cName || 'Shop POS', cLogo);
   try {
     const snap = await fdb.doc('meta/public').get();
-    if (snap.exists && snap.data().shopName) {
-      const name = String(snap.data().shopName);
-      show(name);
-      try { localStorage.setItem('shopName', name); } catch (e) {}
+    if (snap.exists) {
+      const d = snap.data();
+      const name = d.shopName ? String(d.shopName) : (cName || 'Shop POS');
+      const logo = d.logo ? String(d.logo) : '';
+      show(name, logo);
+      try { localStorage.setItem('shopName', name); localStorage.setItem('shopLogo', logo); } catch (e) {}
     }
   } catch (e) {}
 }
@@ -3625,6 +3698,32 @@ async function restoreFromSettings(input) {
     closeModal(); toast('Import complete: ' + jobs.length + ' records.', 4000);
     switchView('settings');
   };
+}
+
+async function confirmApplyMarkups(fillEmpty) {
+  if (state.currentUser.role !== 'admin') return;
+  closeModal();
+  const plan = await planPriceUpdate(fillEmpty);
+  const changes = plan.changes;
+  const markups = plan.markups;
+  if (!changes.length) { toast('No prices needed updating.'); return; }
+  toast('Updating prices on ' + changes.length + ' products...', 3000);
+  const rows = changes.map(function (c) {
+    const data = {};
+    if (c.product.installerPrice === undefined && c.current.installerPrice !== undefined) data.installerPrice = c.current.installerPrice;
+    Object.assign(data, c.calc);
+    return { id: String(c.product.id), data: clone(data) };
+  });
+  try {
+    for (let i = 0; i < rows.length; i += 400) {
+      const b = fdb.batch();
+      rows.slice(i, i + 400).forEach(function (r) { b.set(fdb.collection('products').doc(r.id), r.data, { merge: true }); });
+      await b.commit();
+    }
+  } catch (e) { toast('Could not update prices: ' + friendlyError(e), 6000); return; }
+  rows.forEach(function (r) { const cur = cache.products.get(r.id); if (cur) Object.assign(cur, r.data); });
+  await logActivity('product-edit', state.currentUser.name + ' applied price percentages (' + PRICE_FIELDS.filter(function (f) { return markups[f.key] !== ''; }).map(function (f) { return f.label + ' ' + markups[f.key] + '%'; }).join(', ') + ') to ' + changes.length + (changes.length === 1 ? ' product' : ' products'));
+  toast('Prices updated on ' + changes.length + ' product(s).');
 }
 
 console.log('POS (online) loaded.');
