@@ -192,6 +192,10 @@ _processingDebtSale: false,
 priceTier: 'retail',
 installerId: null,
 editOrig: null,
+instSearch: '',
+instRange: 'all',
+instStart: null,
+instEnd: null,
 };
 const firebaseConfig = {
   apiKey: "AIzaSyBkovjW1GeBHmh1W5Kf8qJcyM54SPYwhJc",
@@ -3288,23 +3292,64 @@ function instStatusBadge(s) {
   return '<span class="status-badge ' + cls + '">' + label + '</span>';
 }
 function setSaleInstaller(v) { state.installerId = v ? Number(v) : null; }
+let _instPickList = [];
 async function refreshInstallerSlot(ctx) {
   if (ctx === 'checkout') {
     const el = document.getElementById('installerSlot_checkout');
     if (!el) return;
     if (state.priceTier !== 'installer') { el.innerHTML = ''; state.installerId = null; return; }
-    const list = await approvedInstallers();
-    if (state.installerId && !list.some(function (i) { return i.id === state.installerId; })) state.installerId = null;
-    el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
-      '<select id="saleInstaller" onchange="setSaleInstaller(this.value)"><option value="">Select an approved installer...</option>' +
-      list.map(function (i) { return '<option value="' + i.id + '"' + (i.id === state.installerId ? ' selected' : '') + '>' + esc(i.name) + (i.phone ? ' (' + esc(i.phone) + ')' : '') + '</option>'; }).join('') +
-      '</select>' +
-      (list.length ? '' : '<div class="errtext">No approved installers yet. A manager or admin can register one in the Installers tab.</div>') +
-      '</div>';
+    await renderInstallerPicker(true);
   } else if (ctx === 'debt') {
     await syncDebtCustomerField();
   }
 }
+async function renderInstallerPicker(focus) {
+  const el = document.getElementById('installerSlot_checkout');
+  if (!el) return;
+  const list = await approvedInstallers();
+  _instPickList = list;
+  if (state.installerId && !list.some(function (i) { return i.id === state.installerId; })) state.installerId = null;
+  const chosen = state.installerId ? list.find(function (i) { return i.id === state.installerId; }) : null;
+  if (chosen) {
+    el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+      '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; border:1px solid var(--brand); background:var(--brand-soft); border-radius:var(--radius);">' +
+      '<span style="font-size:13px;"><strong>' + esc(chosen.name) + '</strong>' + (chosen.phone ? '<br><span style="color:var(--ink-soft);">' + esc(chosen.phone) + '</span>' : '') + '</span>' +
+      '<button class="btn btn-sm" onclick="clearInstaller()">Change</button></div></div>';
+    return;
+  }
+  if (!list.length) {
+    el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+      '<div class="errtext">No approved installers yet. A manager or admin can register one in the Installers tab.</div></div>';
+    return;
+  }
+  el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+    '<input type="text" id="installerSearch" placeholder="Type installer name or phone number..." autocomplete="off" oninput="renderInstallerResults()" onkeydown="installerSearchKey(event)">' +
+    '<div id="installerResults" style="margin-top:6px; max-height:220px; overflow:auto;"></div></div>';
+  renderInstallerResults();
+  if (focus) { const i = document.getElementById('installerSearch'); if (i) i.focus(); }
+}
+function renderInstallerResults() {
+  const box = document.getElementById('installerResults');
+  if (!box) return;
+  const q = (document.getElementById('installerSearch') || {}).value || '';
+  const all = _instPickList.filter(function (i) { return instMatches(i.name, i.phone, q); });
+  const MAX = 8;
+  if (!all.length) { box.innerHTML = '<div style="font-size:13px; color:var(--ink-mute); padding:6px 2px;">No approved installer matches that.</div>'; return; }
+  box.innerHTML = all.slice(0, MAX).map(function (i) {
+    return '<button type="button" class="btn" style="display:block; width:100%; text-align:left; margin-bottom:4px; font-weight:500;" onclick="pickInstaller(' + i.id + ')">' +
+      '<strong>' + esc(i.name) + '</strong>' + (i.phone ? ' <span style="color:var(--ink-soft);">&middot; ' + esc(i.phone) + '</span>' : '') + '</button>';
+  }).join('') + (all.length > MAX ? '<div style="font-size:12px; color:var(--ink-mute); padding:2px;">Showing ' + MAX + ' of ' + all.length + '. Keep typing to narrow it down.</div>' : '');
+}
+function installerSearchKey(e) {
+  e.stopPropagation();
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const q = e.target.value;
+  const m = _instPickList.filter(function (i) { return instMatches(i.name, i.phone, q); });
+  if (m.length >= 1 && (q.trim() || m.length === 1)) pickInstaller(m[0].id);
+}
+function pickInstaller(id) { state.installerId = Number(id); renderInstallerPicker(false); }
+function clearInstaller() { state.installerId = null; renderInstallerPicker(true); }
 async function syncDebtCustomerField() {
   const sel = document.getElementById('debtCustomerSelect');
   if (!sel) return;
@@ -3363,21 +3408,69 @@ async function installerOwes(inst) {
   return open.reduce(function (sum, s) { return sum + (Number(s.balance) || 0); }, 0);
 }
 
+const INST_RANGES = [['all', 'All time'], ['today', 'Today'], ['week', 'Last 7 days'], ['month', 'This month'], ['lastmonth', 'Last month'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['custom', 'Custom range']];
+let _instListSeq = 0, _instRepSeq = 0;
+function instMatches(name, phone, q) {
+  q = String(q || '').trim().toLowerCase();
+  if (!q) return true;
+  if (String(name || '').toLowerCase().indexOf(q) >= 0) return true;
+  if (String(phone || '').toLowerCase().indexOf(q) >= 0) return true;
+  if (/^[\d\s+\-()]+$/.test(q)) { const qd = normPhone(q); return !!qd && normPhone(phone).indexOf(qd) >= 0; }
+  return false;
+}
+function instRangeDates() {
+  const r = state.instRange, now = new Date();
+  let start = 0, end = Infinity;
+  if (r === 'today') { const d = new Date(now); d.setHours(0, 0, 0, 0); start = d.getTime(); }
+  else if (r === 'week') start = Date.now() - 7 * 86400000;
+  else if (r === '30') start = Date.now() - 30 * 86400000;
+  else if (r === '90') start = Date.now() - 90 * 86400000;
+  else if (r === 'month') start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  else if (r === 'lastmonth') { start = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime(); end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999).getTime(); }
+  else if (r === 'custom') {
+    start = state.instStart ? new Date(state.instStart + 'T00:00:00').getTime() : 0;
+    end = state.instEnd ? new Date(state.instEnd + 'T23:59:59.999').getTime() : Infinity;
+  }
+  return { start: start, end: end };
+}
+function onInstFilter() {
+  state.instSearch = document.getElementById('instSearch').value;
+  renderInstallerList(); renderInstallerReport();
+}
+function onInstRangeChange() {
+  state.instRange = document.getElementById('instRange').value;
+  const c = state.instRange === 'custom';
+  document.getElementById('instStart').classList.toggle('hidden', !c);
+  document.getElementById('instEnd').classList.toggle('hidden', !c);
+  renderInstallerReport();
+}
+function onInstDates() {
+  state.instStart = document.getElementById('instStart').value || null;
+  state.instEnd = document.getElementById('instEnd').value || null;
+  renderInstallerReport();
+}
 viewRenderers.installers = async function () {
   const main = document.getElementById('mainArea');
   const isAdm = state.currentUser.role === 'admin';
+  const custom = state.instRange === 'custom';
   main.innerHTML =
     '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;"><h2>Installers</h2>' +
     '<button class="btn btn-primary" onclick="openInstallerForm()">+ Add installer</button></div>' +
     '<p style="font-size:13px; color:var(--ink-soft); margin-bottom:12px;">' + (isAdm
       ? 'Installers you approve can buy at the installer price. Check the phone number before approving.'
       : 'Installers you add wait for admin approval. Only approved installers can be used for the installer price.') + '</p>' +
+    '<div class="searchbar">' +
+    '<input type="text" id="instSearch" placeholder="Search installer by name or phone" style="max-width:300px;" autocomplete="off" value="' + esc(state.instSearch) + '" oninput="onInstFilter()">' +
+    '<select id="instRange" style="max-width:180px;" onchange="onInstRangeChange()">' +
+    INST_RANGES.map(function (o) { return '<option value="' + o[0] + '"' + (state.instRange === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>' +
+    '<input type="date" id="instStart" class="' + (custom ? '' : 'hidden') + '" style="max-width:160px;" value="' + esc(state.instStart || '') + '" onchange="onInstDates()">' +
+    '<input type="date" id="instEnd" class="' + (custom ? '' : 'hidden') + '" style="max-width:160px;" value="' + esc(state.instEnd || '') + '" onchange="onInstDates()">' +
+    '</div>' +
+    '<p style="font-size:12px; color:var(--ink-mute); margin:-4px 0 12px;">The search filters both the installer list and the purchases. The date range applies to purchases.</p>' +
     '<div class="card" id="installerList" style="margin-bottom:18px;"></div>' +
     '<div class="card">' +
     '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;"><h3 style="margin:0;">Installer purchases</h3>' +
-    '<div style="display:flex; gap:8px; align-items:center;"><select id="instRange" onchange="renderInstallerReport()">' +
-    '<option value="month">This month</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="all">All time</option></select>' +
-    '<button class="btn btn-sm" onclick="exportInstallerReport()">Export to Excel</button></div></div>' +
+    '<button class="btn btn-sm" onclick="exportInstallerReport()">Export to Excel</button></div>' +
     '<div id="installerReport"></div></div>';
   await renderInstallerList();
   await renderInstallerReport();
@@ -3386,11 +3479,13 @@ async function renderInstallerList() {
   const el = document.getElementById('installerList');
   if (!el) return;
   const isAdm = state.currentUser.role === 'admin';
-  const list = (await getAll('installers')).sort(function (a, b) {
+  const mySeq = ++_instListSeq;
+  const list = (await getAll('installers')).filter(function (i) { return instMatches(i.name, i.phone, state.instSearch); }).sort(function (a, b) {
     const order = { pending: 0, approved: 1, suspended: 2, rejected: 3 };
     return (order[a.status] - order[b.status]) || String(a.name).localeCompare(String(b.name));
   });
-  if (!list.length) { el.innerHTML = '<div class="empty">No installers yet. Add the first one.</div>'; return; }
+  if (mySeq !== _instListSeq) return;
+  if (!list.length) { el.innerHTML = '<div class="empty">' + (state.instSearch ? 'No installer matches that search.' : 'No installers yet. Add the first one.') + '</div>'; return; }
   el.innerHTML = '<table class="plain"><tr><th>Name</th><th>Phone</th><th>Address</th><th>Added by</th><th>Status</th><th></th></tr>' +
     list.map(function (i) {
       let actions = '';
@@ -3494,15 +3589,11 @@ async function confirmDeleteInstaller(id) {
   renderInstallerList(); renderInstallerReport();
 }
 async function installerReportData() {
-  const range = (document.getElementById('instRange') || {}).value || 'month';
-  let start = 0;
-  const now = new Date();
-  if (range === 'month') start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  else if (range === '30') start = Date.now() - 30 * 86400000;
-  else if (range === '90') start = Date.now() - 90 * 86400000;
-  if (typeof ensureHistory === 'function') await ensureHistory('sales', start);
-  const sales = (await getAll('sales')).filter(function (s) { return s.installerId && s.ts >= start; });
-  const openDebts = (await getAll('debtSales')).filter(function (d) { return d.installerId && d.ts >= start && d.status !== 'cancelled' && d.status !== 'paid' && d.status !== 'converted'; });
+  const rg = instRangeDates();
+  const q = state.instSearch;
+  if (typeof ensureHistory === 'function') await ensureHistory('sales', rg.start);
+  const sales = (await getAll('sales')).filter(function (s) { return s.installerId && s.ts >= rg.start && s.ts <= rg.end; });
+  const openDebts = (await getAll('debtSales')).filter(function (d) { return d.installerId && d.ts >= rg.start && d.ts <= rg.end && d.status !== 'cancelled' && d.status !== 'paid' && d.status !== 'converted'; });
   const installers = await getAll('installers');
   const rows = {};
   function row(id, name, phone, status) { if (!rows[id]) rows[id] = { id: id, Installer: name, Phone: phone || '', Status: status || 'Deleted', Sales: 0, Units: 0, Total: 0, Outstanding: 0, Last: 0 }; return rows[id]; }
@@ -3518,15 +3609,17 @@ async function installerReportData() {
     r.Sales += 1; r.Units += d.items.reduce(function (a, it) { return a + Number(it.qty); }, 0); r.Total += Number(d.subtotal) || 0; r.Outstanding += Number(d.balance) || 0; r.Last = Math.max(r.Last, d.ts);
     tx.push({ Date: fmtDate(d.ts), Type: 'Credit sale (open)', Reference: d.invoiceNumber || ('#' + d.id), Installer: d.installerName, Phone: d.installerPhone || '', Items: d.items.map(function (it) { return it.name + ' x' + it.qty; }).join(', '), Total: Number(d.subtotal) || 0, 'Served by': d.processedBy });
   });
-  const list = Object.values(rows).sort(function (a, b) { return b.Total - a.Total; });
-  return { list: list, tx: tx };
+  const list = Object.values(rows).filter(function (r) { return instMatches(r.Installer, r.Phone, q); }).sort(function (a, b) { return b.Total - a.Total; });
+  return { list: list, tx: tx.filter(function (t) { return instMatches(t.Installer, t.Phone, q); }) };
 }
 async function renderInstallerReport() {
   const el = document.getElementById('installerReport');
   if (!el) return;
+  const mySeq = ++_instRepSeq;
   const data = await installerReportData();
+  if (mySeq !== _instRepSeq) return;
   const list = data.list.filter(function (r) { return r.Sales > 0 || r.Status === 'approved'; });
-  if (!list.length) { el.innerHTML = '<div class="empty">No installers yet.</div>'; return; }
+  if (!list.length) { el.innerHTML = '<div class="empty">' + (state.instSearch ? 'No purchases found for that search in this date range.' : 'No installer purchases in this date range.') + '</div>'; return; }
   el.innerHTML = '<div style="overflow:auto;"><table class="plain"><tr><th>Installer</th><th>Status</th><th>Purchases</th><th>Units</th><th>Total bought</th><th>Owes now</th><th>Last purchase</th></tr>' +
     list.map(function (r) {
       return '<tr><td><strong>' + esc(r.Installer) + '</strong><div style="font-size:11px; color:var(--ink-mute);">' + esc(r.Phone) + '</div></td><td>' + (r.Status === 'Deleted' ? '<span class="badge badge-role">Deleted</span>' : instStatusBadge(r.Status)) + '</td><td>' + r.Sales + '</td><td>' + r.Units + '</td><td>' + fmt(r.Total) + '</td><td>' + (r.Outstanding > 0 ? '<span style="color:var(--danger);">' + fmt(r.Outstanding) + '</span>' : fmt(0)) + '</td><td>' + (r.Last ? fmtDateShort(r.Last) : '-') + '</td></tr>';
