@@ -2176,7 +2176,7 @@ return spHead('Price percentages', 'Set how much is added on top of cost for eac
 sset('Percentages above cost', 'Selling price = cost + percentage, rounded up to the nearest ' + PRICE_ROUND_TO + '. A blank box counts as 0%, so the price equals the cost (rounded up).',
 '<div class="sform">' +
 PRICE_FIELDS.map(f => '<div class="field"><label>' + f.label + ' (% above cost)</label><input type="number" id="' + f.setInput + '" min="0" step="0.5" value="' + esc(markups[f.key]) + '"></div>').join('') +
-'</div><button class="btn btn-primary" onclick="saveMarkups()">Save percentages</button>') +
+'</div><button class="btn btn-primary" style="margin-top:14px;" onclick="saveMarkups()">Save percentages</button>') +
 sset('Apply to existing products', 'Save the percentages first, then reprice the products already in stock. You will see a review before anything changes.',
 '<button class="btn btn-warning" onclick="reviewApplyMarkups()">Apply to all products</button>');
 }
