@@ -191,7 +191,7 @@ hr.sep { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
 const DB_NAME = 'shopPosDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 let db;
 var LOGO_CACHE = '';
 let state = {
@@ -217,7 +217,12 @@ selectedDebtId: null,
 pendingDebtSale: null,
 _processingDebtSale: false,
 priceTier: 'retail',
+installerId: null,
 editOrig: null,
+instSearch: '',
+instRange: 'all',
+instStart: null,
+instEnd: null,
 };
 const firebaseConfig = {
   apiKey: "AIzaSyBkovjW1GeBHmh1W5Kf8qJcyM54SPYwhJc",
@@ -235,7 +240,7 @@ try { fdb.enablePersistence({ synchronizeTabs: true }).catch(function () {}); } 
 fauth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(function () {});
 const FV = firebase.firestore.FieldValue;
 const EMAIL_SUFFIX = '@sims-pos.app';
-const STORES = ['users', 'products', 'sales', 'expenses', 'activity', 'settings', 'debtors', 'debtSales', 'debtPayments'];
+const STORES = ['users', 'products', 'sales', 'expenses', 'activity', 'settings', 'debtors', 'debtSales', 'debtPayments', 'installers'];
 const WINDOW_DAYS = { sales: 30, activity: 14 };
 const cache = {};
 STORES.forEach(function (s) { cache[s] = new Map(); });
@@ -249,8 +254,8 @@ function newId() { return Date.now() * 1000 + Math.floor(Math.random() * 1000); 
 function clone(v) { return v === undefined ? v : JSON.parse(JSON.stringify(v)); }
 function storesForRole(role) {
   if (role === 'admin') return STORES;
-  if (role === 'manager') return ['products', 'sales', 'expenses', 'settings', 'debtors', 'debtSales', 'debtPayments'];
-  return ['products', 'settings'];
+  if (role === 'manager') return ['products', 'sales', 'expenses', 'settings', 'debtors', 'debtSales', 'debtPayments', 'installers'];
+  return ['products', 'settings', 'installers'];
 }
 function stopListeners() {
   unsubs.forEach(function (u) { try { u(); } catch (e) {} });
@@ -476,8 +481,9 @@ const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&a
 const findProd = (products, item) => products.find(x => item.productId != null && x.id === item.productId) || products.find(x => x.name === item.name);
 const itemsText = items => items.map(i => i.name + ' x' + i.qty).join(', ');
 const isPriv = () => !!state.currentUser && (state.currentUser.role === 'manager' || state.currentUser.role === 'admin');
+function installerPriceOf(p) { return N(p.installerPrice !== undefined ? p.installerPrice : p.retailPrice); }
 const isBlank = v => v === null || v === undefined || v === '';
-function hasTierPrice(p, tier) { return !isBlank(tier === 'wholesale' ? p.wholesalePrice : p.retailPrice); }
+function hasTierPrice(p, tier) { if (tier === 'installer') return !isBlank(p.installerPrice !== undefined ? p.installerPrice : p.retailPrice); return !isBlank(tier === 'wholesale' ? p.wholesalePrice : p.retailPrice); }
 function noPriceMessage(p, tier) { return p.name + ' has no ' + tier + ' price (empty or 0). Add it in Inventory first.'; }
 function canSellAt(p, tier, disc) { return tierPrice(p, tier, disc) > 0; }
 function hasZeroPriceLine(lines) {
@@ -486,7 +492,7 @@ if (bad) toast(bad.name + ' has a price of 0. Remove it, or set its price in Inv
 return !!bad;
 }
 const priceText = (p, tier, disc) => hasTierPrice(p, tier) ? fmt(tierPrice(p, tier, disc)) : 'No ' + tier + ' price';
-function tierPrice(p, tier, disc) { return tier === 'wholesale' ? N(p.wholesalePrice) : N(p.retailPrice) * (1 - (disc || 0) / 100); }
+function tierPrice(p, tier, disc) { if (tier === 'installer') return installerPriceOf(p); return tier === 'wholesale' ? N(p.wholesalePrice) : N(p.retailPrice) * (1 - (disc || 0) / 100); }
 function unitCostOf(it, costByName) { return it.cost !== undefined ? N(it.cost) : N((costByName || {})[it.name]); }
 function lineProfit(it, costByName) { return (N(it.price) - unitCostOf(it, costByName)) * N(it.qty); }
 function saleCostProfit(s, costByName) { let c = 0, pr = 0; s.items.forEach(it => { c += unitCostOf(it, costByName) * N(it.qty); pr += lineProfit(it, costByName); }); return { c, pr }; }
@@ -497,9 +503,10 @@ const t = state.priceTier;
 return '<div class="tierswitch">' +
 '<button class="' + (t === 'retail' ? 'on' : '') + '" onclick="requestTierChange(\'' + ctx + '\',\'retail\')">Retail</button>' +
 '<button class="' + (t === 'wholesale' ? 'on' : '') + '" onclick="requestTierChange(\'' + ctx + '\',\'wholesale\')">Wholesale</button>' +
+'<button class="' + (t === 'installer' ? 'on' : '') + '" onclick="requestTierChange(\'' + ctx + '\',\'installer\')">Installer</button>' +
 '</div>';
 }
-function refreshTierSlot(ctx) { const el = document.getElementById('tierSlot_' + ctx); if (el) el.innerHTML = tierSwitchHTML(ctx); }
+function refreshTierSlot(ctx) { const el = document.getElementById('tierSlot_' + ctx); if (el) el.innerHTML = tierSwitchHTML(ctx); refreshInstallerSlot(ctx); }
 function refreshTierUI(ctx) {
 refreshTierSlot(ctx);
 if (ctx === 'checkout') { renderCart(); renderProductGrid(); }
@@ -524,18 +531,18 @@ toast('Wholesale needs at least ' + min + ' units in total. The cart has ' + tot
 return false;
 }
 async function logBlockedWholesale(where) {
-toast('Wholesale pricing is restricted to managers and admins.');
+toast('Wholesale and installer pricing is restricted to managers and admins.');
 await logActivity('wholesale-blocked', (state.currentUser ? state.currentUser.name + ' (' + state.currentUser.role + ')' : 'Unknown user') + ' attempted a restricted price in ' + where + ' - blocked');
 }
 async function guardTier(lines, tier, where, disc) {
 if (isPriv()) return true;
-let bad = tier !== 'retail' || lines.some(l => l.priceTier === 'wholesale');
+let bad = tier !== 'retail' || lines.some(l => l.priceTier === 'wholesale' || l.priceTier === 'installer');
 if (!bad) {
 for (const l of lines) {
 const p = l.productId ? await getOne('products', l.productId) : null;
 if (!p) continue;
 const w = N(p.wholesalePrice), r = N(p.retailPrice) * (1 - (disc || 0) / 100);
-if (Math.abs(N(l.price) - w) < 0.005 && Math.abs(N(l.price) - r) >= 0.005) { bad = true; break; }
+if ([w, installerPriceOf(p)].some(x => Math.abs(N(l.price) - x) < 0.005) && Math.abs(N(l.price) - r) >= 0.005) { bad = true; break; }
 }
 }
 if (bad) await logBlockedWholesale(where);
@@ -544,6 +551,7 @@ return !bad;
 let _pendingTier = null;
 async function requestTierChange(ctx, tier) {
 if (tier === state.priceTier) return;
+if (ctx === 'editdebt' && tier === 'installer' && !(state.editOrig && state.editOrig.tier === 'installer')) { toast('To sell on credit at the installer price, create a new debt sale and choose the installer.', 6000); return; }
 if (state.cart.length === 0) { state.priceTier = tier; refreshTierUI(ctx); return; }
 const disc = (ctx === 'checkout' && tier === 'retail') ? await getSetting('discountPercent', 0) : 0;
 const newCart = [];
@@ -571,10 +579,11 @@ await logActivity('price-tier-change', state.currentUser.name + ' switched ' + l
 async function migrateProductPricing() {
 const prods = await getAll('products');
 for (const p of prods) {
-if (p.price === undefined && p.cost === undefined && p.retailPrice !== undefined && p.costPrice !== undefined && p.wholesalePrice !== undefined) continue;
+if (p.price === undefined && p.cost === undefined && p.retailPrice !== undefined && p.costPrice !== undefined && p.wholesalePrice !== undefined && p.installerPrice !== undefined) continue;
 if (p.costPrice === undefined) p.costPrice = N(p.cost);
 if (p.retailPrice === undefined) p.retailPrice = N(p.price);
 if (p.wholesalePrice === undefined) p.wholesalePrice = p.retailPrice;
+if (p.installerPrice === undefined) p.installerPrice = p.retailPrice;
 delete p.cost; delete p.price;
 await put('products', p);
 }
@@ -801,7 +810,7 @@ const run = async () => {
 const text = await fileInput.files[0].text();
 let data;
 try { data = JSON.parse(text); } catch (e) { err.textContent = 'Invalid backup file.'; return; }
-for (const store of ['users','products','sales','expenses','activity','debtors','debtSales','debtPayments']) {
+for (const store of ['users','products','sales','expenses','activity','debtors','debtSales','debtPayments','installers']) {
 const all = await getAll(store);
 for (const row of all) await del(store, row.id);
 for (const row of (data[store] || [])) await put(store, row);
@@ -824,7 +833,7 @@ document.getElementById('doRestoreBtn').onclick = async () => { closeModal(); aw
 }
 function logout() {
 logActivity('logout', state.currentUser.name + ' logged out');
-state.currentUser = null; state.cart = []; state.priceTier = 'retail'; state.view = 'checkout';
+state.currentUser = null; state.cart = []; state.priceTier = 'retail'; state.installerId = null; state.view = 'checkout';
 state.pendingDebtSale = null; state._processingDebtSale = false;
 boot();
 }
@@ -832,6 +841,7 @@ function tabsForRole(role) {
 const t = [{ id: 'checkout', label: 'Checkout' }];
 if (role === 'manager' || role === 'admin') {
 t.push({ id: 'debtors', label: 'Debtors' });
+t.push({ id: 'installers', label: 'Installers' });
 t.push({ id: 'inventory', label: 'Inventory' });
 t.push({ id: 'reports', label: 'Reports' });
 t.push({ id: 'expenses', label: 'Expenses' });
@@ -915,7 +925,7 @@ main.innerHTML =
 '</div>' +
 '<div class="card" style="height:fit-content;">' +
 '<p style="font-size:12.5px; color:var(--ink-soft); margin-bottom:10px;">Cart &middot; ' + esc(state.currentUser.name) + ' (' + state.currentUser.role + ')</p>' +
-'<div id="cartLines"></div>' +
+'<div id="installerSlot_checkout"></div><div id="cartLines"></div>' +
 '<div style="display:flex; justify-content:space-between; font-size:17px; font-weight:700; margin:12px 0;">' +
 '<span>Total</span><span id="cartTotal">' + fmt(0) + '</span>' +
 '</div>' +
@@ -926,6 +936,7 @@ document.getElementById('checkoutSearch').focus();
 attachScanner(handleCheckoutScan);
 await renderProductGrid();
 renderCart();
+refreshInstallerSlot('checkout');
 };
 async function renderProductGrid() {
 const q = (document.getElementById('checkoutSearch')?.value || '').toLowerCase();
@@ -1019,6 +1030,8 @@ async function completeSale() {
 if (hasZeroPriceLine(state.cart)) return;
 if (state.cart.length === 0) { toast('Cart is empty.'); return; }
 if (!(await meetsWholesaleMin(state.cart, state.priceTier))) return;
+if (state.priceTier === 'installer' && !(await installerChosenOk())) return;
+const _inst = state.priceTier === 'installer' ? await getOne('installers', state.installerId) : null;
 const total = state.cart.reduce((s, l) => s + l.price * l.qty, 0);
 const totalQty = state.cart.reduce((s, l) => s + l.qty, 0);
 const itemsHtml = state.cart.map(l =>
@@ -1030,6 +1043,7 @@ const itemsHtml = state.cart.map(l =>
 ).join('');
 modal(
 '<h3>Confirm sale' + tierBadge(state.priceTier) + '</h3>' +
+(_inst ? '<p style="font-size:13px; margin-bottom:8px;">Installer: <strong>' + esc(_inst.name) + '</strong></p>' : '') +
 '<p style="font-size:13px; color:var(--ink-soft); margin-bottom:12px;">Please review the items below before completing this sale.</p>' +
 '<div style="background:var(--bg); border-radius:10px; padding:14px; margin-bottom:14px;">' +
 itemsHtml +
@@ -1050,6 +1064,8 @@ async function confirmCompleteSale() {
 if (hasZeroPriceLine(state.cart)) return;
 if (state.cart.length === 0) { closeModal(); toast('Cart is empty.'); return; }
 const tier = state.priceTier;
+const instInfo = await activeInstaller(tier);
+if (instInfo === false) { closeModal(); return; }
 const disc = tier === 'retail' ? await getSetting('discountPercent', 0) : 0;
 if (!(await guardTier(state.cart, tier, 'sale', disc))) { closeModal(); return; }
 const total = state.cart.reduce((s, l) => s + l.price * l.qty, 0);
@@ -1073,7 +1089,7 @@ await put('products', p);
 const sale = {
 items: saleItems, total, status: 'completed',
 processedBy: state.currentUser.name, role: state.currentUser.role,
-priceTier: tier, ts: Date.now(), discountApplied: disc,
+priceTier: tier, ts: Date.now(), discountApplied: disc, ...(instInfo || {}),
 receiptNumber: await generateReceiptNumber()
 };
 const id = await put('sales', sale);
@@ -1096,6 +1112,7 @@ modal(
 '<h3>Sale completed</h3>' +
 '<div style="background:var(--bg); border-radius:10px; padding:14px; margin-bottom:14px;">' +
 '<div style="font-size:12px; color:var(--ink-mute); margin-bottom:6px;">Receipt ' + (sale.receiptNumber || '#'+sale.id) + '</div>' +
+(sale.installerName ? '<div style="font-size:12px; margin-bottom:6px;">Installer: <strong>' + esc(sale.installerName) + '</strong></div>' : '') +
 itemsHtml +
 '<div style="display:flex; justify-content:space-between; font-weight:700; font-size:15px; border-top:1px solid var(--line); margin-top:6px; padding-top:6px;">' +
 '<span>Total</span><span>' + fmt(sale.total) + '</span>' +
@@ -1132,6 +1149,7 @@ logoImgHtml() +
 'Receipt #: ' + receiptDisplay + '<br>' +
 'Date: ' + fmtDate(sale.ts) + '<br>' +
 'Served by: ' + esc(sale.processedBy) +
+(sale.installerName ? '<br>Installer: ' + esc(sale.installerName) : '') +
 (sale.discountApplied ? '<br>Discount: ' + sale.discountApplied + '%' : '') +
 '</div>' +
 '<table style="width:100%; font-size:11px; margin:8px 0;">' + itemsHtml + '</table>' +
@@ -1222,7 +1240,7 @@ const el = document.getElementById('invList');
 if (products.length === 0) { el.innerHTML = '<div class="empty">No products yet.</div>'; return; }
 el.innerHTML =
 '<table class="plain">' +
-'<tr><th><input type="checkbox" id="prodSelectAll" onchange="toggleSelectAllProd(this)"></th><th>Name</th><th>SKU</th><th>Category</th><th>Cost</th><th>Retail</th><th>Wholesale</th><th>Stock</th><th></th></tr>' +
+'<tr><th><input type="checkbox" id="prodSelectAll" onchange="toggleSelectAllProd(this)"></th><th>Name</th><th>SKU</th><th>Category</th><th>Cost</th><th>Retail</th><th>Wholesale</th><th>Installer</th><th>Stock</th><th></th></tr>' +
 products.map(p =>
 '<tr>' +
 '<td><input type="checkbox" class="prodCheck" value="' + p.id + '" onchange="onProdCheckChange()"></td>' +
@@ -1230,7 +1248,7 @@ products.map(p =>
 '<td>' + (p.sku || '&mdash;') + '</td>' +
 '<td>' + (p.category || '&mdash;') + '</td>' +
 '<td>' + fmt(p.costPrice) + '</td>' +
-['retail', 'wholesale'].map(t => '<td>' + (hasTierPrice(p, t) ? fmt(t === 'retail' ? p.retailPrice : p.wholesalePrice) : '&mdash;') + '</td>').join('') +
+['retail', 'wholesale', 'installer'].map(t => '<td>' + (hasTierPrice(p, t) ? fmt(t === 'retail' ? p.retailPrice : t === 'wholesale' ? p.wholesalePrice : installerPriceOf(p)) : '&mdash;') + '</td>').join('') +
 '<td class="' + (p.stock<=threshold?'lowstock':'') + '">' + p.stock + (p.stock<=threshold?' (low)':'') + '</td>' +
 '<td style="text-align:right; white-space:nowrap;">' +
 '<button class="btn btn-sm" onclick="openProductForm(' + p.id + ')">Edit</button> ' +
@@ -1258,6 +1276,7 @@ return {
 'Cost Price': cost,
 'Retail Price': hasTierPrice(p, 'retail') ? price : '',
 'Wholesale Price': hasTierPrice(p, 'wholesale') ? wholesale : '',
+'Installer Price': hasTierPrice(p, 'installer') ? installerPriceOf(p) : '',
 'Stock': stock,
 'Status': status,
 'Stock Value (Cost)': cost * stock
@@ -1407,7 +1426,8 @@ if (state.currentUser.role === 'admin') renderStockOverview();
 }
 const PRICE_FIELDS = [
 { key: 'retailPrice', setting: 'markupRetail', input: 'pfPrice', setInput: 'stMarkupRetail', label: 'Retail' },
-{ key: 'wholesalePrice', setting: 'markupWholesale', input: 'pfWholesale', setInput: 'stMarkupWholesale', label: 'Wholesale' }
+{ key: 'wholesalePrice', setting: 'markupWholesale', input: 'pfWholesale', setInput: 'stMarkupWholesale', label: 'Wholesale' },
+{ key: 'installerPrice', setting: 'markupInstaller', input: 'pfInstaller', setInput: 'stMarkupInstaller', label: 'Installer' }
 ];
 const PRICE_ROUND_TO = 50;
 async function getMarkups() {
@@ -1464,8 +1484,8 @@ const noCost = [];
 for (const p of products) {
 if (!(N(p.costPrice) > 0)) { noCost.push(p.name); continue; }
 const calc = pricesFromCost(N(p.costPrice), markups);
-if (!fillEmpty) for (const t of ['retail', 'wholesale']) if (!hasTierPrice(p, t)) delete calc[t + 'Price'];
-const current = { retailPrice: N(p.retailPrice), wholesalePrice: N(p.wholesalePrice) };
+if (!fillEmpty) for (const t of ['retail', 'wholesale', 'installer']) if (!hasTierPrice(p, t)) delete calc[t + 'Price'];
+const current = { retailPrice: N(p.retailPrice), wholesalePrice: N(p.wholesalePrice), installerPrice: installerPriceOf(p) };
 if (Object.keys(calc).some(k => !hasTierPrice(p, k.replace('Price', '')) || calc[k] !== current[k])) changes.push({ product: p, current, calc });
 }
 return { markups, changes, noCost };
@@ -1491,7 +1511,7 @@ modal(
 '<label style="display:flex; align-items:center; gap:8px; margin:10px 0;"><input type="checkbox" id="applyFillEmpty" ' + (fillEmpty ? 'checked' : '') + ' onchange="reviewApplyMarkups(this.checked)"> Also fill empty prices</label>' +
 (changes.length ? '<p style="font-size:13px; color:var(--ink-soft); margin-bottom:10px;">Using your saved percentages. Any prices you typed by hand on these products will be replaced.</p>' : '') +
 (belowCost ? '<p class="errtext">Warning: with the ' + discount + '% discount, ' + belowCost + ' product(s) would sell below cost at retail.</p>' : '') +
-(changes.length ? '<div style="max-height:220px; overflow:auto;"><table class="plain"><tr><th>Name</th><th>Retail</th><th>Wholesale</th></tr>' + rows + '</table></div>' : '') +
+(changes.length ? '<div style="max-height:220px; overflow:auto;"><table class="plain"><tr><th>Name</th><th>Retail</th><th>Wholesale</th><th>Installer</th></tr>' + rows + '</table></div>' : '') +
 (noCost.length ? '<p style="font-size:13px; margin-top:10px;"><b>No cost price, left unchanged (' + noCost.length + '):</b></p><div style="font-size:13px; max-height:100px; overflow:auto;">' + noCost.map(n => esc(n)).join('<br>') + '</div>' : '') +
 '<div class="modalactions">' +
 '<button class="btn" onclick="closeModal()">' + (changes.length ? 'Cancel' : 'Close') + '</button>' +
@@ -1505,6 +1525,8 @@ closeModal();
 const { markups, changes } = await planPriceUpdate(fillEmpty);
 for (const c of changes) {
 const p = c.product;
+c.before = { ...p, installerPrice: p.installerPrice !== undefined ? p.installerPrice : p.retailPrice };
+if (p.installerPrice === undefined) p.installerPrice = c.current.installerPrice;
 Object.assign(p, c.calc);
 await put('products', p);
 }
@@ -1522,6 +1544,7 @@ modal(
 '<div class="field"><label>Cost price</label><input type="number" id="pfCost" value="' + esc(p?(p.costPrice||''):'') + '"></div>' +
 '<div class="field"><label>Retail price</label><input type="number" id="pfPrice" value="' + esc(p?(p.retailPrice ?? ''):'') + '"></div>' +
 '<div class="field"><label>Wholesale price</label><input type="number" id="pfWholesale" value="' + esc(p?(p.wholesalePrice ?? ''):'') + '"></div>' +
+'<div class="field"><label>Installer price</label><input type="number" id="pfInstaller" value="' + esc(p && hasTierPrice(p, 'installer')?installerPriceOf(p):'') + '"></div>' +
 '</div>' +
 '<div class="row">' +
 '<div class="field"><label>Stock</label><input type="number" id="pfStock" value="' + esc(p?p.stock:0) + '"></div>' +
@@ -1548,6 +1571,8 @@ const retailPrice = rRaw === '' ? null : Number(rRaw);
 const costPrice = Number(document.getElementById('pfCost').value || 0);
 const wRaw = document.getElementById('pfWholesale').value;
 const wholesalePrice = wRaw === '' ? null : Number(wRaw);
+const iRaw = document.getElementById('pfInstaller').value;
+const installerPrice = iRaw === '' ? null : Number(iRaw);
 const stock = Number(document.getElementById('pfStock').value);
 const category = document.getElementById('pfCategory').value.trim();
 const sku = document.getElementById('pfSku').value.trim();
@@ -1556,21 +1581,22 @@ const err = document.getElementById('pfErr');
 if (!name) { err.textContent = 'Enter a product name.'; return; }
 if (isNaN(retailPrice) || retailPrice < 0) { err.textContent = 'Enter a valid retail price.'; return; }
 if (isNaN(wholesalePrice) || wholesalePrice < 0) { err.textContent = 'Enter a valid wholesale price.'; return; }
+if (isNaN(installerPrice) || installerPrice < 0) { err.textContent = 'Enter a valid installer price.'; return; }
 if (isNaN(costPrice) || costPrice < 0) { err.textContent = 'Enter a valid cost price.'; return; }
 const allProducts = await getAll('products');
 const existing = allProducts.find(p => p.name.toLowerCase() === name.toLowerCase() && (productId === null || p.id !== productId));
 if (existing) { err.textContent = 'A product with the name "' + name + '" already exists.'; return; }
 let p = productId ? await getOne('products', productId) : {};
-const snap = (o) => ({ name: o.name || '', costPrice: N(o.costPrice), retailPrice: hasTierPrice(o, 'retail') ? N(o.retailPrice) : null, wholesalePrice: hasTierPrice(o, 'wholesale') ? N(o.wholesalePrice) : null, stock: N(o.stock), category: o.category || '', sku: o.sku || '', barcode: o.barcode || '' });
+const snap = (o) => ({ name: o.name || '', costPrice: N(o.costPrice), retailPrice: hasTierPrice(o, 'retail') ? N(o.retailPrice) : null, wholesalePrice: hasTierPrice(o, 'wholesale') ? N(o.wholesalePrice) : null, installerPrice: hasTierPrice(o, 'installer') ? installerPriceOf(o) : null, stock: N(o.stock), category: o.category || '', sku: o.sku || '', barcode: o.barcode || '' });
 const before = productId ? snap(p) : null;
-p.name = name; p.costPrice = costPrice; p.retailPrice = retailPrice; p.wholesalePrice = wholesalePrice; delete p.installerPrice; p.stock = stock;
+p.name = name; p.costPrice = costPrice; p.retailPrice = retailPrice; p.wholesalePrice = wholesalePrice; p.installerPrice = installerPrice; p.stock = stock;
 p.category = category || null; p.sku = sku || null; p.barcode = barcode || null;
 delete p.price; delete p.cost;
 let diffs = [];
 if (productId) {
 const after = snap(p);
-const labels = { name: 'name', costPrice: 'costPrice', retailPrice: 'retailPrice', wholesalePrice: 'wholesalePrice', stock: 'stock', category: 'category', sku: 'sku', barcode: 'barcode' };
-const money = { costPrice: 1, retailPrice: 1, wholesalePrice: 1 };
+const labels = { name: 'name', costPrice: 'costPrice', retailPrice: 'retailPrice', wholesalePrice: 'wholesalePrice', installerPrice: 'installerPrice', stock: 'stock', category: 'category', sku: 'sku', barcode: 'barcode' };
+const money = { costPrice: 1, retailPrice: 1, wholesalePrice: 1, installerPrice: 1 };
 const show = (k, v) => money[k] ? (v === null ? '(empty)' : fmt(v)) : (v === '' ? '(empty)' : String(v));
 for (const k of Object.keys(labels)) if (before[k] !== after[k]) diffs.push(labels[k] + ': ' + show(k, before[k]) + ' \u2192 ' + show(k, after[k]));
 if (diffs.length === 0) { closeModal(); toast('No changes made.'); return; }
@@ -1652,7 +1678,7 @@ const products = await getAll('products');
 const costByName = {}; products.forEach(p => costByName[p.name] = p.costPrice || 0);
 let totalCogs = 0;
 completed.forEach(s => s.items.forEach(it => { totalCogs += unitCostOf(it, costByName) * it.qty; }));
-const tierAgg = { retail: { r: 0, p: 0 }, wholesale: { r: 0, p: 0 } };
+const tierAgg = { retail: { r: 0, p: 0 }, wholesale: { r: 0, p: 0 }, installer: { r: 0, p: 0 } };
 completed.forEach(s => s.items.forEach(it => { const tr = it.priceTier || s.priceTier; const t = tierAgg[tr] ? tr : 'retail'; tierAgg[t].r += N(it.price) * N(it.qty); tierAgg[t].p += lineProfit(it, costByName); }));
 const grossProfit = revenue - totalCogs;
 const totalExpenses = expensesInRange.reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -1662,7 +1688,8 @@ let html = '<div class="metric"><div class="lbl">Revenue</div><div class="val">'
 if (isAdmin) {
 html += '<div class="metric"><div class="lbl">Cost of goods</div><div class="val">' + fmt(totalCogs) + '</div></div><div class="metric"><div class="lbl">Gross profit</div><div class="val">' + fmt(grossProfit) + '</div></div><div class="metric"><div class="lbl">Expenses</div><div class="val">' + fmt(totalExpenses) + '</div></div><div class="metric"><div class="lbl">Net profit</div><div class="val">' + fmt(netProfit) + '</div></div>' +
 '<div class="metric"><div class="lbl">Retail revenue / profit</div><div class="val" style="font-size:16px;">' + fmt(tierAgg.retail.r) + ' / ' + fmt(tierAgg.retail.p) + '</div></div>' +
-'<div class="metric"><div class="lbl">Wholesale revenue / profit</div><div class="val" style="font-size:16px;">' + fmt(tierAgg.wholesale.r) + ' / ' + fmt(tierAgg.wholesale.p) + '</div></div>';
+'<div class="metric"><div class="lbl">Wholesale revenue / profit</div><div class="val" style="font-size:16px;">' + fmt(tierAgg.wholesale.r) + ' / ' + fmt(tierAgg.wholesale.p) + '</div></div>' +
+'<div class="metric"><div class="lbl">Installer revenue / profit</div><div class="val" style="font-size:16px;">' + fmt(tierAgg.installer.r) + ' / ' + fmt(tierAgg.installer.p) + '</div></div>';
 }
 metricsEl.innerHTML = html;
 const txEl = document.getElementById('txTable');
@@ -2250,7 +2277,7 @@ async function exportBackup() {
 const data = {
 users: await getAll('users'), products: await getAll('products'), sales: await getAll('sales'),
 expenses: await getAll('expenses'), activity: await getAll('activity'), settings: await getAll('settings'),
-debtors: await getAll('debtors'), debtSales: await getAll('debtSales'), debtPayments: await getAll('debtPayments')
+debtors: await getAll('debtors'), debtSales: await getAll('debtSales'), debtPayments: await getAll('debtPayments'), installers: await getAll('installers')
 };
 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
 const a = document.createElement('a');
@@ -2274,7 +2301,7 @@ document.getElementById('confirmRestoreBtn').onclick = async () => {
 const text = await input.files[0].text();
 let data;
 try { data = JSON.parse(text); } catch (e) { toast('Invalid backup file.'); return; }
-for (const store of ['users','products','sales','expenses','activity','debtors','debtSales','debtPayments']) {
+for (const store of ['users','products','sales','expenses','activity','debtors','debtSales','debtPayments','installers']) {
 const all = await getAll(store);
 for (const row of all) await del(store, row.id);
 for (const row of (data[store] || [])) await put(store, row);
@@ -2420,7 +2447,7 @@ const balance = debtorBalances[d.id] || 0;
 const status = balance > 0 ? 'positive' : 'zero';
 return '<div class="debtor-card" onclick="renderDebtorDetail(' + d.id + ')">' +
 '<div style="display:flex; justify-content:space-between; align-items:center;">' +
-'<div><div class="dname">' + esc(d.name) + '</div><div class="dphone">' + esc(d.phone || 'No phone') + '</div></div>' +
+'<div><div class="dname">' + esc(d.name) + (d.installerId ? ' <span class="badge badge-role">Installer</span>' : '') + '</div><div class="dphone">' + esc(d.phone || 'No phone') + '</div></div>' +
 '<div style="text-align:right;"><div class="dbalance ' + status + '">' + fmt(balance) + '</div><div style="font-size:11px; color:var(--ink-mute);">' + (balance>0 ? 'Owing' : 'Settled') + '</div></div>' +
 '</div>' +
 '</div>';
@@ -2625,6 +2652,7 @@ closeModal(); toast('Customer updated.'); renderDebtorDetail(debtorId);
 function openDeleteDebtor(debtorId) {
 getOne('debtors', debtorId).then(d => {
 getAll('debtSales').then(sales => {
+if (d.installerId) { toast('This customer is a registered installer. Remove them from Installers instead.', 6000); return; }
 const active = sales.filter(s => s.debtorId === debtorId && s.status !== 'paid' && s.status !== 'cancelled' && s.status !== 'converted');
 if (active.length > 0) { toast('Cannot delete: Customer has active debts. Settle them first.'); return; }
 modal(
@@ -2694,6 +2722,7 @@ debtorOpts +
 attachScanner((code) => handleDebtScan(code));
 await renderDebtProductGrid();
 renderDebtCart();
+await syncDebtCustomerField();
 document.getElementById('debtProductSearch').focus();
 }
 async function refreshDebtorSelect() {
@@ -2788,7 +2817,15 @@ if (totalEl) totalEl.textContent = fmt(total);
 }
 async function reviewDebtSale() {
 if (hasZeroPriceLine(state.cart)) return;
-const debtorId = Number(document.getElementById('debtCustomerSelect').value);
+let debtorId = Number(document.getElementById('debtCustomerSelect').value);
+let instInfo = null;
+if (state.priceTier === 'installer') {
+const _inst = debtorId ? await getOne('installers', debtorId) : null;
+if (!_inst || _inst.status !== 'approved') { document.getElementById('debtSaleErr').textContent = 'Choose an approved installer.'; return; }
+const _dr = await ensureInstallerDebtor(_inst);
+debtorId = _dr.id;
+instInfo = { installerId: _inst.id, installerName: _inst.name, installerPhone: _inst.phone || null };
+}
 const dueDate = document.getElementById('debtDueDate').value;
 const notes = document.getElementById('debtNotes').value.trim();
 const err = document.getElementById('debtSaleErr');
@@ -2807,6 +2844,7 @@ debtorName: debtor.name,
 dueDate: dueDate || null,
 notes: notes || null,
 priceTier: state.priceTier,
+installer: instInfo,
 itemsSnapshot: state.cart.map(l => ({ ...l }))
 };
 const subtotal = state.pendingDebtSale.itemsSnapshot.reduce((s, l) => s + l.price * l.qty, 0);
@@ -2819,6 +2857,7 @@ const itemsHtml = state.pendingDebtSale.itemsSnapshot.map(l =>
 ).join('');
 modal(
 '<h3>Confirm debt sale' + tierBadge(state.pendingDebtSale.priceTier) + '</h3>' +
+(instInfo ? '<p style="font-size:13px; margin-bottom:8px;">Installer: <strong>' + esc(instInfo.installerName) + '</strong></p>' : '') +
 '<p style="font-size:13px; color:var(--ink-soft); margin-bottom:12px;">Please review the debt sale details before creating.</p>' +
 '<div style="background:var(--bg); border-radius:10px; padding:14px; margin-bottom:14px;">' +
 '<div style="display:flex; justify-content:space-between; font-size:13px; padding:5px 0;">' +
@@ -2878,6 +2917,7 @@ return;
 }
 const tier = pending.priceTier || 'retail';
 if (!(await guardTier(pending.itemsSnapshot, tier, 'debt sale', 0))) { state._processingDebtSale = false; closeModal(); return; }
+if (tier === 'installer') { const _i = pending.installer ? await getOne('installers', pending.installer.installerId) : null; if (!_i || _i.status !== 'approved') { state._processingDebtSale = false; closeModal(); toast('That installer is not approved. Debt sale blocked.', 5000); return; } }
 for (const line of pending.itemsSnapshot) {
 const p = await getOne('products', line.productId);
 if (!p || p.stock < line.qty) {
@@ -2905,6 +2945,7 @@ subtotal: subtotal,
 amountPaid: 0,
 balance: subtotal,
 priceTier: tier,
+...(pending.installer || {}),
 status: 'pending',
 processedBy: state.currentUser.name,
 role: state.currentUser.role,
@@ -3085,6 +3126,7 @@ originalDebt.items = debtItems;
 originalDebt.subtotal = newSubtotal;
 originalDebt.balance = newSubtotal - originalDebt.amountPaid;
 originalDebt.priceTier = tier;
+if (tier !== 'installer') { originalDebt.installerId = null; originalDebt.installerName = null; originalDebt.installerPhone = null; }
 originalDebt.notes = notes || null;
 originalDebt.updatedAt = Date.now();
 await put('debtSales', originalDebt);
@@ -3144,6 +3186,7 @@ processedBy: debt.processedBy,
 role: debt.role,
 ts: Date.now(),
 originalDebtId: debt.id,
+...(debt.installerId ? { installerId: debt.installerId, installerName: debt.installerName, installerPhone: debt.installerPhone } : {}),
 source: 'debt-conversion',
 receiptNumber: await generateReceiptNumber()
 };
@@ -3200,6 +3243,7 @@ logoImgHtml() +
 '<div style="border-top:1px dashed #999; border-bottom:1px dashed #999; padding:6px 0; font-size:11px;">' +
 '<strong>DEBT INVOICE #' + (debt.invoiceNumber || '#'+debt.id) + '</strong><br>' +
 'Customer: ' + esc(debtor?debtor.name:'Unknown') + '<br>' +
+(debt.installerName ? 'Installer: ' + esc(debt.installerName) + '<br>' : '') +
 (debtor && debtor.phone ? 'Phone: ' + esc(debtor.phone) + '<br>' : '') +
 'Date: ' + fmtDate(debt.ts) + '<br>' +
 (debt.dueDate ? 'Due: ' + fmtDate(debt.dueDate) + '<br>' : '') +
@@ -3332,7 +3376,365 @@ XLSX.writeFile(wb, 'debtors-report-' + new Date().toISOString().slice(0,10) + '.
 await logActivity('export-debtors', state.currentUser.name + ' exported debtors report to Excel');
 toast('Debtors report exported.');
 }
+/* ===== INSTALLERS ===== */
 async function guardTier() { return true; }
+function normPhone(p) { return String(p || '').replace(/\D/g, ''); }
+async function approvedInstallers() {
+  return (await getAll('installers')).filter(function (i) { return i.status === 'approved'; })
+    .sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
+}
+function instStatusBadge(s) {
+  const cls = { approved: 'paid', pending: 'pending', suspended: 'cancelled', rejected: 'cancelled' }[s] || 'pending';
+  const label = { approved: 'Approved', pending: 'Pending', suspended: 'Suspended', rejected: 'Rejected' }[s] || s;
+  return '<span class="status-badge ' + cls + '">' + label + '</span>';
+}
+function setSaleInstaller(v) { state.installerId = v ? Number(v) : null; }
+let _instPickList = [];
+async function refreshInstallerSlot(ctx) {
+  if (ctx === 'checkout') {
+    const el = document.getElementById('installerSlot_checkout');
+    if (!el) return;
+    if (state.priceTier !== 'installer') { el.innerHTML = ''; state.installerId = null; return; }
+    await renderInstallerPicker(true);
+  } else if (ctx === 'debt') {
+    await syncDebtCustomerField();
+  }
+}
+async function renderInstallerPicker(focus) {
+  const el = document.getElementById('installerSlot_checkout');
+  if (!el) return;
+  const list = await approvedInstallers();
+  _instPickList = list;
+  if (state.installerId && !list.some(function (i) { return i.id === state.installerId; })) state.installerId = null;
+  const chosen = state.installerId ? list.find(function (i) { return i.id === state.installerId; }) : null;
+  if (chosen) {
+    el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+      '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; border:1px solid var(--brand); background:var(--brand-soft); border-radius:var(--radius);">' +
+      '<span style="font-size:13px;"><strong>' + esc(chosen.name) + '</strong>' + (chosen.phone ? '<br><span style="color:var(--ink-soft);">' + esc(chosen.phone) + '</span>' : '') + '</span>' +
+      '<button class="btn btn-sm" onclick="clearInstaller()">Change</button></div></div>';
+    return;
+  }
+  if (!list.length) {
+    el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+      '<div class="errtext">No approved installers yet. A manager or admin can register one in the Installers tab.</div></div>';
+    return;
+  }
+  el.innerHTML = '<div class="field"><label>Installer <span style="color:var(--danger);">*</span></label>' +
+    '<input type="text" id="installerSearch" placeholder="Type installer name or phone number..." autocomplete="off" oninput="renderInstallerResults()" onkeydown="installerSearchKey(event)">' +
+    '<div id="installerResults" style="margin-top:6px; max-height:220px; overflow:auto;"></div></div>';
+  renderInstallerResults();
+  if (focus) { const i = document.getElementById('installerSearch'); if (i) i.focus(); }
+}
+function renderInstallerResults() {
+  const box = document.getElementById('installerResults');
+  if (!box) return;
+  const q = (document.getElementById('installerSearch') || {}).value || '';
+  const all = _instPickList.filter(function (i) { return instMatches(i.name, i.phone, q); });
+  const MAX = 8;
+  if (!all.length) { box.innerHTML = '<div style="font-size:13px; color:var(--ink-mute); padding:6px 2px;">No approved installer matches that.</div>'; return; }
+  box.innerHTML = all.slice(0, MAX).map(function (i) {
+    return '<button type="button" class="btn" style="display:block; width:100%; text-align:left; margin-bottom:4px; font-weight:500;" onclick="pickInstaller(' + i.id + ')">' +
+      '<strong>' + esc(i.name) + '</strong>' + (i.phone ? ' <span style="color:var(--ink-soft);">&middot; ' + esc(i.phone) + '</span>' : '') + '</button>';
+  }).join('') + (all.length > MAX ? '<div style="font-size:12px; color:var(--ink-mute); padding:2px;">Showing ' + MAX + ' of ' + all.length + '. Keep typing to narrow it down.</div>' : '');
+}
+function installerSearchKey(e) {
+  e.stopPropagation();
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const q = e.target.value;
+  const m = _instPickList.filter(function (i) { return instMatches(i.name, i.phone, q); });
+  if (m.length >= 1 && (q.trim() || m.length === 1)) pickInstaller(m[0].id);
+}
+function pickInstaller(id) { state.installerId = Number(id); renderInstallerPicker(false); }
+function clearInstaller() { state.installerId = null; renderInstallerPicker(true); }
+async function syncDebtCustomerField() {
+  const sel = document.getElementById('debtCustomerSelect');
+  if (!sel) return;
+  const field = sel.parentNode;
+  const label = field ? field.querySelector('label') : null;
+  const prev = sel.value;
+  if (state.priceTier === 'installer') {
+    const list = await approvedInstallers();
+    sel.innerHTML = '<option value="">Select installer...</option>' + list.map(function (i) {
+      return '<option value="' + i.id + '">' + esc(i.name) + (i.phone ? ' (' + esc(i.phone) + ')' : '') + '</option>';
+    }).join('');
+    if (label) label.innerHTML = 'Installer <span style="color:var(--danger);">*</span>';
+    const pre = state.pendingDebtSale && state.pendingDebtSale.installer ? state.pendingDebtSale.installer.installerId : null;
+    if (pre) sel.value = String(pre);
+  } else {
+    const debtors = await getAll('debtors');
+    sel.innerHTML = '<option value="">Select customer...</option>' + debtors.map(function (d) {
+      return '<option value="' + d.id + '">' + esc(d.name) + (d.phone ? ' (' + esc(d.phone) + ')' : '') + (d.installerId ? ' - Installer' : '') + '</option>';
+    }).join('');
+    if (label) label.innerHTML = 'Customer <span style="color:var(--danger);">*</span>';
+    if (prev) sel.value = prev;
+  }
+}
+async function refreshDebtorSelect() { await syncDebtCustomerField(); toast('List refreshed.'); }
+async function installerChosenOk() {
+  if (!state.installerId) { toast('Choose an approved installer for the installer price.', 5000); return false; }
+  const inst = await getOne('installers', state.installerId);
+  if (!inst || inst.status !== 'approved') { toast('That installer is not approved. Choose another.', 5000); await refreshInstallerSlot('checkout'); return false; }
+  return true;
+}
+async function activeInstaller(tier) {
+  if (tier !== 'installer') return null;
+  const ok = await installerChosenOk();
+  if (!ok) return false;
+  const inst = await getOne('installers', state.installerId);
+  return { installerId: inst.id, installerName: inst.name, installerPhone: inst.phone || null };
+}
+async function ensureInstallerDebtor(inst) {
+  const debtors = await getAll('debtors');
+  let d = debtors.find(function (x) { return x.installerId === inst.id; });
+  if (d) return d;
+  const ph = normPhone(inst.phone);
+  d = ph ? debtors.find(function (x) { return normPhone(x.phone) === ph; }) : null;
+  if (d) { d.installerId = inst.id; d.updatedAt = Date.now(); await put('debtors', d); return d; }
+  d = { name: inst.name, phone: inst.phone || null, email: null, address: inst.address || null, installerId: inst.id, createdAt: Date.now(), updatedAt: Date.now() };
+  d.id = await put('debtors', d);
+  return d;
+}
+async function installerOwes(inst) {
+  const debts = await getAll('debtSales');
+  const debtors = await getAll('debtors');
+  const linked = debtors.filter(function (x) { return x.installerId === inst.id; }).map(function (x) { return x.id; });
+  const open = debts.filter(function (s) {
+    return (s.installerId === inst.id || linked.indexOf(s.debtorId) >= 0) && s.status !== 'paid' && s.status !== 'cancelled' && s.status !== 'converted';
+  });
+  return open.reduce(function (sum, s) { return sum + (Number(s.balance) || 0); }, 0);
+}
+
+const INST_RANGES = [['all', 'All time'], ['today', 'Today'], ['week', 'Last 7 days'], ['month', 'This month'], ['lastmonth', 'Last month'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['custom', 'Custom range']];
+let _instListSeq = 0, _instRepSeq = 0;
+function instMatches(name, phone, q) {
+  q = String(q || '').trim().toLowerCase();
+  if (!q) return true;
+  if (String(name || '').toLowerCase().indexOf(q) >= 0) return true;
+  if (String(phone || '').toLowerCase().indexOf(q) >= 0) return true;
+  if (/^[\d\s+\-()]+$/.test(q)) { const qd = normPhone(q); return !!qd && normPhone(phone).indexOf(qd) >= 0; }
+  return false;
+}
+function instRangeDates() {
+  const r = state.instRange, now = new Date();
+  let start = 0, end = Infinity;
+  if (r === 'today') { const d = new Date(now); d.setHours(0, 0, 0, 0); start = d.getTime(); }
+  else if (r === 'week') start = Date.now() - 7 * 86400000;
+  else if (r === '30') start = Date.now() - 30 * 86400000;
+  else if (r === '90') start = Date.now() - 90 * 86400000;
+  else if (r === 'month') start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  else if (r === 'lastmonth') { start = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime(); end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999).getTime(); }
+  else if (r === 'custom') {
+    start = state.instStart ? new Date(state.instStart + 'T00:00:00').getTime() : 0;
+    end = state.instEnd ? new Date(state.instEnd + 'T23:59:59.999').getTime() : Infinity;
+  }
+  return { start: start, end: end };
+}
+function onInstFilter() {
+  state.instSearch = document.getElementById('instSearch').value;
+  renderInstallerList(); renderInstallerReport();
+}
+function onInstRangeChange() {
+  state.instRange = document.getElementById('instRange').value;
+  const c = state.instRange === 'custom';
+  document.getElementById('instStart').classList.toggle('hidden', !c);
+  document.getElementById('instEnd').classList.toggle('hidden', !c);
+  renderInstallerReport();
+}
+function onInstDates() {
+  state.instStart = document.getElementById('instStart').value || null;
+  state.instEnd = document.getElementById('instEnd').value || null;
+  renderInstallerReport();
+}
+viewRenderers.installers = async function () {
+  const main = document.getElementById('mainArea');
+  const isAdm = state.currentUser.role === 'admin';
+  const custom = state.instRange === 'custom';
+  main.innerHTML =
+    '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;"><h2>Installers</h2>' +
+    '<button class="btn btn-primary" onclick="openInstallerForm()">+ Add installer</button></div>' +
+    '<p style="font-size:13px; color:var(--ink-soft); margin-bottom:12px;">' + (isAdm
+      ? 'Installers you approve can buy at the installer price. Check the phone number before approving.'
+      : 'Installers you add wait for admin approval. Only approved installers can be used for the installer price.') + '</p>' +
+    '<div class="searchbar">' +
+    '<input type="text" id="instSearch" placeholder="Search installer by name or phone" style="max-width:300px;" autocomplete="off" value="' + esc(state.instSearch) + '" oninput="onInstFilter()">' +
+    '<select id="instRange" style="max-width:180px;" onchange="onInstRangeChange()">' +
+    INST_RANGES.map(function (o) { return '<option value="' + o[0] + '"' + (state.instRange === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>' +
+    '<input type="date" id="instStart" class="' + (custom ? '' : 'hidden') + '" style="max-width:160px;" value="' + esc(state.instStart || '') + '" onchange="onInstDates()">' +
+    '<input type="date" id="instEnd" class="' + (custom ? '' : 'hidden') + '" style="max-width:160px;" value="' + esc(state.instEnd || '') + '" onchange="onInstDates()">' +
+    '</div>' +
+    '<p style="font-size:12px; color:var(--ink-mute); margin:-4px 0 12px;">The search filters both the installer list and the purchases. The date range applies to purchases.</p>' +
+    '<div class="card" id="installerList" style="margin-bottom:18px;"></div>' +
+    '<div class="card">' +
+    '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;"><h3 style="margin:0;">Installer purchases</h3>' +
+    '<button class="btn btn-sm" onclick="exportInstallerReport()">Export to Excel</button></div>' +
+    '<div id="installerReport"></div></div>';
+  await renderInstallerList();
+  await renderInstallerReport();
+};
+async function renderInstallerList() {
+  const el = document.getElementById('installerList');
+  if (!el) return;
+  const isAdm = state.currentUser.role === 'admin';
+  const mySeq = ++_instListSeq;
+  const list = (await getAll('installers')).filter(function (i) { return instMatches(i.name, i.phone, state.instSearch); }).sort(function (a, b) {
+    const order = { pending: 0, approved: 1, suspended: 2, rejected: 3 };
+    return (order[a.status] - order[b.status]) || String(a.name).localeCompare(String(b.name));
+  });
+  if (mySeq !== _instListSeq) return;
+  if (!list.length) { el.innerHTML = '<div class="empty">' + (state.instSearch ? 'No installer matches that search.' : 'No installers yet. Add the first one.') + '</div>'; return; }
+  el.innerHTML = '<table class="plain"><tr><th>Name</th><th>Phone</th><th>Address</th><th>Added by</th><th>Status</th><th></th></tr>' +
+    list.map(function (i) {
+      let actions = '';
+      if (isAdm) {
+        if (i.status === 'pending' || i.status === 'rejected') actions += '<button class="btn btn-sm btn-primary" onclick="setInstallerStatus(' + i.id + ',\'approved\')">Approve</button> ';
+        if (i.status === 'pending') actions += '<button class="btn btn-sm" onclick="setInstallerStatus(' + i.id + ',\'rejected\')">Reject</button> ';
+        if (i.status === 'approved') actions += '<button class="btn btn-sm" onclick="setInstallerStatus(' + i.id + ',\'suspended\')">Suspend</button> ';
+        if (i.status === 'suspended') actions += '<button class="btn btn-sm btn-primary" onclick="setInstallerStatus(' + i.id + ',\'approved\')">Reactivate</button> ';
+        actions += '<button class="btn btn-sm" onclick="openInstallerForm(' + i.id + ')">Edit</button> ';
+        actions += '<button class="btn btn-sm btn-danger" onclick="openDeleteInstaller(' + i.id + ')">Delete</button>';
+      } else if (i.status === 'pending') { actions = '<span style="font-size:12px; color:var(--ink-mute);">Waiting for admin approval</span>'; }
+      return '<tr><td><strong>' + esc(i.name) + '</strong>' + (i.notes ? '<div style="font-size:11px; color:var(--ink-mute);">' + esc(i.notes) + '</div>' : '') + '</td>' +
+        '<td>' + esc(i.phone || '') + '</td><td>' + esc(i.address || '') + '</td>' +
+        '<td>' + esc(i.createdBy || '') + (i.approvedBy ? '<div style="font-size:11px; color:var(--ink-mute);">Approved by ' + esc(i.approvedBy) + '</div>' : '') + '</td>' +
+        '<td>' + instStatusBadge(i.status) + '</td><td style="text-align:right; white-space:nowrap;">' + actions + '</td></tr>';
+    }).join('') + '</table>';
+}
+async function openInstallerForm(id) {
+  const i = id ? await getOne('installers', id) : null;
+  if (id && state.currentUser.role !== 'admin') return;
+  modal(
+    '<h3>' + (i ? 'Edit installer' : 'Add installer') + '</h3>' +
+    '<div class="field"><label>Full name <span style="color:var(--danger);">*</span></label><input type="text" id="instName" value="' + esc(i ? i.name : '') + '"></div>' +
+    '<div class="field"><label>Phone number <span style="color:var(--danger);">*</span></label><input type="text" id="instPhone" value="' + esc(i ? (i.phone || '') : '') + '"></div>' +
+    '<div class="field"><label>Address or business</label><input type="text" id="instAddress" value="' + esc(i ? (i.address || '') : '') + '"></div>' +
+    '<div class="field"><label>Notes (optional)</label><input type="text" id="instNotes" value="' + esc(i ? (i.notes || '') : '') + '"></div>' +
+    (!i && state.currentUser.role !== 'admin' ? '<p style="font-size:12px; color:var(--ink-mute);">This installer will wait for admin approval before they can be used.</p>' : '') +
+    '<div id="instErr" class="errtext"></div>' +
+    '<div class="modalactions"><button class="btn" onclick="closeModal()">Cancel</button>' +
+    '<button class="btn btn-primary" onclick="saveInstaller(' + (i ? i.id : 'null') + ')">' + (i ? 'Save changes' : 'Save installer') + '</button></div>'
+  );
+}
+async function saveInstaller(id) {
+  const name = document.getElementById('instName').value.trim();
+  const phone = document.getElementById('instPhone').value.trim();
+  const address = document.getElementById('instAddress').value.trim();
+  const notes = document.getElementById('instNotes').value.trim();
+  const err = document.getElementById('instErr');
+  if (!name) { err.textContent = 'Enter the installer\'s name.'; return; }
+  if (normPhone(phone).length < 6) { err.textContent = 'Enter a valid phone number.'; return; }
+  const all = await getAll('installers');
+  if (all.some(function (x) { return x.id !== id && normPhone(x.phone) === normPhone(phone); })) { err.textContent = 'An installer with this phone number is already registered.'; return; }
+  const isAdm = state.currentUser.role === 'admin';
+  if (id) {
+    if (!isAdm) return;
+    const i = await getOne('installers', id);
+    i.name = name; i.phone = phone; i.address = address || null; i.notes = notes || null; i.updatedAt = Date.now();
+    await put('installers', i);
+    const d = (await getAll('debtors')).find(function (x) { return x.installerId === id; });
+    if (d) { d.name = name; d.phone = phone; d.address = address || null; d.updatedAt = Date.now(); await put('debtors', d); }
+    await logActivity('installer-edit', state.currentUser.name + ' edited installer ' + name);
+    closeModal(); toast('Installer updated.');
+  } else {
+    const inst = {
+      name: name, phone: phone, address: address || null, notes: notes || null,
+      status: isAdm ? 'approved' : 'pending',
+      createdBy: state.currentUser.name, createdByRole: state.currentUser.role, createdAt: Date.now(),
+      approvedBy: isAdm ? state.currentUser.name : null, approvedAt: isAdm ? Date.now() : null
+    };
+    inst.id = await put('installers', inst);
+    if (isAdm) await ensureInstallerDebtor(inst);
+    await logActivity('installer-add', state.currentUser.name + ' registered installer ' + name + (isAdm ? ' (approved)' : ' (pending approval)'));
+    closeModal(); toast(isAdm ? 'Installer added and approved.' : 'Installer added. Waiting for admin approval.', 4000);
+  }
+  renderInstallerList(); renderInstallerReport();
+}
+async function setInstallerStatus(id, status) {
+  if (state.currentUser.role !== 'admin') { toast('Only the admin can do that.'); return; }
+  const i = await getOne('installers', id);
+  if (!i) return;
+  const before = i.status;
+  i.status = status; i.updatedAt = Date.now();
+  if (status === 'approved') { i.approvedBy = state.currentUser.name; i.approvedAt = Date.now(); }
+  await put('installers', i);
+  if (status === 'approved') await ensureInstallerDebtor(i);
+  const word = { approved: before === 'suspended' ? 'reactivated' : 'approved', rejected: 'rejected', suspended: 'suspended' }[status];
+  await logActivity('installer-' + word, state.currentUser.name + ' ' + word + ' installer ' + i.name);
+  toast('Installer ' + word + '.');
+  renderInstallerList(); renderInstallerReport();
+}
+async function openDeleteInstaller(id) {
+  if (state.currentUser.role !== 'admin') return;
+  const i = await getOne('installers', id);
+  if (!i) return;
+  const owed = await installerOwes(i);
+  if (owed > 0) { toast(i.name + ' still owes ' + fmt(owed) + '. Settle or cancel their debts first.', 6000); return; }
+  modal(
+    '<h3>Delete ' + esc(i.name) + '?</h3>' +
+    '<p style="font-size:13px; color:var(--ink-soft);">Past sales and receipts keep this installer\'s name. They can no longer be used for new sales. This cannot be undone. To stop them temporarily, use Suspend instead.</p>' +
+    '<div class="modalactions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-danger" onclick="confirmDeleteInstaller(' + id + ')">Delete</button></div>'
+  );
+}
+async function confirmDeleteInstaller(id) {
+  const i = await getOne('installers', id);
+  if (!i) { closeModal(); return; }
+  const d = (await getAll('debtors')).find(function (x) { return x.installerId === id; });
+  if (d) { d.installerId = null; d.updatedAt = Date.now(); await put('debtors', d); }
+  await del('installers', id);
+  await logActivity('installer-delete', state.currentUser.name + ' deleted installer ' + i.name);
+  closeModal(); toast('Installer deleted.');
+  renderInstallerList(); renderInstallerReport();
+}
+async function installerReportData() {
+  const rg = instRangeDates();
+  const q = state.instSearch;
+  if (typeof ensureHistory === 'function') await ensureHistory('sales', rg.start);
+  const sales = (await getAll('sales')).filter(function (s) { return s.installerId && s.ts >= rg.start && s.ts <= rg.end; });
+  const openDebts = (await getAll('debtSales')).filter(function (d) { return d.installerId && d.ts >= rg.start && d.ts <= rg.end && d.status !== 'cancelled' && d.status !== 'paid' && d.status !== 'converted'; });
+  const installers = await getAll('installers');
+  const rows = {};
+  function row(id, name, phone, status) { if (!rows[id]) rows[id] = { id: id, Installer: name, Phone: phone || '', Status: status || 'Deleted', Sales: 0, Units: 0, Total: 0, Outstanding: 0, Last: 0 }; return rows[id]; }
+  installers.forEach(function (i) { row(i.id, i.name, i.phone, i.status); });
+  const tx = [];
+  sales.forEach(function (s) {
+    const r = row(s.installerId, s.installerName, s.installerPhone, (installers.find(function (i) { return i.id === s.installerId; }) || {}).status);
+    r.Sales += 1; r.Units += s.items.reduce(function (a, it) { return a + Number(it.qty); }, 0); r.Total += Number(s.total) || 0; r.Last = Math.max(r.Last, s.ts);
+    tx.push({ Date: fmtDate(s.ts), Type: s.source === 'debt-conversion' ? 'Credit sale (paid)' : 'Sale', Reference: s.receiptNumber || ('#' + s.id), Installer: s.installerName, Phone: s.installerPhone || '', Items: s.items.map(function (it) { return it.name + ' x' + it.qty; }).join(', '), Total: Number(s.total) || 0, 'Served by': s.processedBy });
+  });
+  openDebts.forEach(function (d) {
+    const r = row(d.installerId, d.installerName, d.installerPhone, (installers.find(function (i) { return i.id === d.installerId; }) || {}).status);
+    r.Sales += 1; r.Units += d.items.reduce(function (a, it) { return a + Number(it.qty); }, 0); r.Total += Number(d.subtotal) || 0; r.Outstanding += Number(d.balance) || 0; r.Last = Math.max(r.Last, d.ts);
+    tx.push({ Date: fmtDate(d.ts), Type: 'Credit sale (open)', Reference: d.invoiceNumber || ('#' + d.id), Installer: d.installerName, Phone: d.installerPhone || '', Items: d.items.map(function (it) { return it.name + ' x' + it.qty; }).join(', '), Total: Number(d.subtotal) || 0, 'Served by': d.processedBy });
+  });
+  const list = Object.values(rows).filter(function (r) { return instMatches(r.Installer, r.Phone, q); }).sort(function (a, b) { return b.Total - a.Total; });
+  return { list: list, tx: tx.filter(function (t) { return instMatches(t.Installer, t.Phone, q); }) };
+}
+async function renderInstallerReport() {
+  const el = document.getElementById('installerReport');
+  if (!el) return;
+  const mySeq = ++_instRepSeq;
+  const data = await installerReportData();
+  if (mySeq !== _instRepSeq) return;
+  const list = data.list.filter(function (r) { return r.Sales > 0 || r.Status === 'approved'; });
+  if (!list.length) { el.innerHTML = '<div class="empty">' + (state.instSearch ? 'No purchases found for that search in this date range.' : 'No installer purchases in this date range.') + '</div>'; return; }
+  el.innerHTML = '<div style="overflow:auto;"><table class="plain"><tr><th>Installer</th><th>Status</th><th>Purchases</th><th>Units</th><th>Total bought</th><th>Owes now</th><th>Last purchase</th></tr>' +
+    list.map(function (r) {
+      return '<tr><td><strong>' + esc(r.Installer) + '</strong><div style="font-size:11px; color:var(--ink-mute);">' + esc(r.Phone) + '</div></td><td>' + (r.Status === 'Deleted' ? '<span class="badge badge-role">Deleted</span>' : instStatusBadge(r.Status)) + '</td><td>' + r.Sales + '</td><td>' + r.Units + '</td><td>' + fmt(r.Total) + '</td><td>' + (r.Outstanding > 0 ? '<span style="color:var(--danger);">' + fmt(r.Outstanding) + '</span>' : fmt(0)) + '</td><td>' + (r.Last ? fmtDateShort(r.Last) : '-') + '</td></tr>';
+    }).join('') + '</table></div>';
+}
+async function exportInstallerReport() {
+  if (typeof XLSX === 'undefined') { toast('Excel export needs an internet connection the first time.', 5000); return; }
+  const data = await installerReportData();
+  const summary = data.list.map(function (r) {
+    return { Installer: r.Installer, Phone: r.Phone, Status: r.Status, Purchases: r.Sales, Units: r.Units, 'Total bought': r.Total, 'Owes now': r.Outstanding, 'Last purchase': r.Last ? fmtDate(r.Last) : '' };
+  });
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'Summary');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data.tx), 'Purchases');
+  XLSX.writeFile(wb, 'installer-purchases-' + new Date().toISOString().slice(0, 10) + '.xlsx');
+  await logActivity('export', state.currentUser.name + ' exported the installer purchases report');
+}
+
 /* ===== ONLINE (Firebase) OVERRIDES ===== */
 function authMsg(e) {
   const c = (e && e.code) || '';
@@ -3509,7 +3911,7 @@ async function createFirstAdmin() {
 }
 async function logout() {
   try { await logActivity('logout', state.currentUser.name + ' logged out'); } catch (e) {}
-  state.currentUser = null; state.cart = []; state.priceTier = 'retail'; state.view = 'checkout';
+  state.currentUser = null; state.cart = []; state.priceTier = 'retail'; state.installerId = null; state.view = 'checkout';
   state.pendingDebtSale = null; state._processingDebtSale = false;
   stopListeners();
   try { await fauth.signOut(); } catch (e) {}
@@ -3653,6 +4055,8 @@ async function confirmCompleteSale() {
   const tier = state.priceTier;
   const disc = tier === 'retail' ? await getSetting('discountPercent', 0) : 0;
   if (!(await guardTier(state.cart, tier, 'sale', disc))) { closeModal(); return; }
+  const instInfo = await activeInstaller(tier);
+  if (instInfo === false) { closeModal(); return; }
   const total = state.cart.reduce(function (s, l) { return s + l.price * l.qty; }, 0);
   const cart = state.cart.slice();
   state._sellBusy = true;
@@ -3664,7 +4068,7 @@ async function confirmCompleteSale() {
         items: cart.map(function (l) { return { productId: l.productId, name: l.name, price: l.price, originalPrice: l.originalPrice, cost: costs[String(l.productId)] || 0, priceTier: tier, qty: l.qty }; }),
         total: total, status: 'completed',
         processedBy: state.currentUser.name, role: state.currentUser.role,
-        priceTier: tier, ts: Date.now(), discountApplied: disc, receiptNumber: number
+        priceTier: tier, ts: Date.now(), discountApplied: disc, ...(instInfo || {}), receiptNumber: number
       };
     });
   } catch (e) {
@@ -3694,6 +4098,7 @@ async function confirmDebtSale() {
   if (!pending.itemsSnapshot || pending.itemsSnapshot.length === 0) { state._processingDebtSale = false; state.pendingDebtSale = null; closeModal(); toast('Cart is empty.'); return; }
   const tier = pending.priceTier || 'retail';
   if (!(await guardTier(pending.itemsSnapshot, tier, 'debt sale', 0))) { state._processingDebtSale = false; closeModal(); return; }
+  if (tier === 'installer') { const _i = pending.installer ? await getOne('installers', pending.installer.installerId) : null; if (!_i || _i.status !== 'approved') { state._processingDebtSale = false; closeModal(); toast('That installer is not approved. Debt sale blocked.', 5000); return; } }
   let debtSale;
   try {
     debtSale = await runStockTx(pending.itemsSnapshot, 'debtSales', 'D', function (id, number, costs) {
@@ -3706,7 +4111,7 @@ async function confirmDebtSale() {
         subtotal: subtotal, amountPaid: 0, balance: subtotal, priceTier: tier, status: 'pending',
         processedBy: state.currentUser.name, role: state.currentUser.role, ts: Date.now(),
         dueDate: pending.dueDate ? new Date(pending.dueDate).getTime() : null,
-        notes: pending.notes || null, invoiceNumber: number
+        notes: pending.notes || null, ...(pending.installer || {}), invoiceNumber: number
       };
     });
   } catch (e) {
@@ -3732,7 +4137,7 @@ async function exportBackup() {
   const data = {
     users: await getAll('users'), products: await getAll('products'), sales: await getAll('sales'),
     expenses: await getAll('expenses'), activity: await getAll('activity'), settings: await getAll('settings'),
-    debtors: await getAll('debtors'), debtSales: await getAll('debtSales'), debtPayments: await getAll('debtPayments')
+    debtors: await getAll('debtors'), debtSales: await getAll('debtSales'), debtPayments: await getAll('debtPayments'), installers: await getAll('installers')
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -3758,7 +4163,7 @@ async function restoreFromSettings(input) {
     let data;
     try { data = JSON.parse(await input.files[0].text()); } catch (e) { closeModal(); toast('Invalid backup file.'); return; }
     const jobs = [];
-    ['products', 'sales', 'expenses', 'activity', 'debtors', 'debtSales', 'debtPayments'].forEach(function (store) {
+    ['products', 'sales', 'expenses', 'activity', 'debtors', 'debtSales', 'debtPayments', 'installers'].forEach(function (store) {
       (data[store] || []).forEach(function (row) { if (row && row.id !== undefined && row.id !== null) jobs.push([store, String(row.id), row]); });
     });
     (data.settings || []).forEach(function (row) {
@@ -3793,6 +4198,7 @@ async function confirmApplyMarkups(fillEmpty) {
   toast('Updating prices on ' + changes.length + ' products...', 3000);
   const rows = changes.map(function (c) {
     const data = {};
+    if (c.product.installerPrice === undefined && c.current.installerPrice !== undefined) data.installerPrice = c.current.installerPrice;
     Object.assign(data, c.calc);
     return { id: String(c.product.id), data: clone(data) };
   });
